@@ -64,7 +64,7 @@ Basic organizer scripts usually move files blindly by extension, which can break
 Run the interactive menu directly in Windows PowerShell 5.1+ or PowerShell 7+:
 
 ```powershell
-irm [https://raw.githubusercontent.com/YogeshTundiya/windows-smart-file-organizer/main/SmartSort.ps1](https://raw.githubusercontent.com/YogeshTundiya/windows-smart-file-organizer/main/SmartSort.ps1) | iex
+irm https://raw.githubusercontent.com/YogeshTundiya/windows-smart-file-organizer/main/SmartSort.ps1 | iex
 ```
 
 Run directly with CLI parameters (for example, previewing a connected pendrive):
