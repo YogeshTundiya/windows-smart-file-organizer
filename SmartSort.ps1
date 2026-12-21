@@ -8,12 +8,16 @@
     shortcuts, VMware/VirtualBox VMs, mounted ISOs, Python virtual environments, and
     locked files, moves safe items quickly via .NET APIs, and supports one-command undo.
 
-    Run with no arguments to launch the interactive step-by-step menu, or pass switches
-    for scripting and Task Scheduler automation.
+    Run with no arguments to launch the interactive step-by-step menu, run directly via
+    irm ... | iex, or pass switches for scripting and Task Scheduler automation.
 
 .EXAMPLE
     .\SmartSort.ps1
-    Launches the interactive menu.
+    Launches the interactive menu locally.
+
+.EXAMPLE
+    irm https://raw.githubusercontent.com/YogeshTundiya/windows-smart-file-organizer/main/SmartSort.ps1 | iex
+    Runs the interactive menu directly from GitHub without downloading first.
 
 .EXAMPLE
     .\SmartSort.ps1 -Preview
@@ -54,9 +58,11 @@ param(
     [int]$MaxFolderScanDepth = 3
 )
 
+$Script:PrevErrorAction = $ErrorActionPreference
 $ErrorActionPreference = "Stop"
 $Script:Version = "2.0.0"
 $Script:SelfPath = $MyInvocation.MyCommand.Path
+$Script:IsRemoteRun = [string]::IsNullOrEmpty($Script:SelfPath)
 
 # ==============================================================================
 #  PATH, UI & UTILITY HELPERS
@@ -1363,7 +1369,11 @@ function Invoke-SmartSort {
     Write-Status "OK" "Finished in $($moveSw.ElapsedMilliseconds) ms | Moved: $movedCount | Skipped/Failed: $failedCount | Protected/Kept: $($keptItems.Count)" "Green"
     if ($logPath) {
         Write-Host "       Undo log : $logPath" -ForegroundColor DarkGray
-        Write-Host "       Undo cmd : .\SmartSort.ps1 -UndoLast" -ForegroundColor DarkGray
+        if ($Script:IsRemoteRun) {
+            Write-Host "       Undo cmd : Option [7] in menu, or run the remote URL with -UndoLast" -ForegroundColor DarkGray
+        } else {
+            Write-Host "       Undo cmd : .\SmartSort.ps1 -UndoLast" -ForegroundColor DarkGray
+        }
     }
 }
 
@@ -1663,12 +1673,14 @@ try {
 
     if ($UndoLast -or $UndoLog) {
         Invoke-UndoSort -SrcPath $resolvedSource -DestPath $resolvedDest -SpecificLog $UndoLog
-        exit 0
+        if (-not $Script:IsRemoteRun) { exit 0 }
+        return
     }
 
     if ($Menu -or $PSBoundParameters.Count -eq 0) {
         Start-InteractiveMenu -InitialSource $resolvedSource -InitialDest $resolvedDest
-        exit 0
+        if (-not $Script:IsRemoteRun) { exit 0 }
+        return
     }
 
     Invoke-SmartSort `
@@ -1685,5 +1697,7 @@ try {
 } catch {
     Write-Host ""
     Write-Status "!" "$($_.Exception.Message)" "Red"
-    exit 1
+    if (-not $Script:IsRemoteRun) { exit 1 }
+} finally {
+    $ErrorActionPreference = $Script:PrevErrorAction
 }
