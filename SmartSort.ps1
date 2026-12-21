@@ -3,46 +3,46 @@
     SmartSort-PS: Fast, safety-first file and folder organizer for Windows PowerShell.
 
 .DESCRIPTION
-    A File Juggler-style CLI organizer that scans your Downloads (or any target folder)
-    before touching anything, displays a clear step-by-step plan, protects active apps,
-    shortcuts, VMware/VirtualBox VMs, mounted ISOs, Python virtual environments, and
-    locked files, moves safe items quickly via .NET APIs, and supports one-command undo.
-
-    Run with no arguments to launch the interactive step-by-step menu, run directly via
-    irm ... | iex, or pass switches for scripting and Task Scheduler automation.
+    A File Juggler-style CLI organizer that lets you pick Downloads, Documents, Pictures,
+    Music, Videos, a connected USB pendrive, or any non-C: drive, scans before touching
+    anything, protects active apps, shortcuts, VMware/VirtualBox VMs, mounted ISOs,
+    Python virtual environments, and locked files, moves safe items quickly via .NET
+    APIs, and supports one-command undo.
 
 .EXAMPLE
     .\SmartSort.ps1
-    Launches the interactive menu locally.
+    Launches the interactive step-by-step menu.
 
 .EXAMPLE
     irm https://raw.githubusercontent.com/YogeshTundiya/windows-smart-file-organizer/main/SmartSort.ps1 | iex
     Runs the interactive menu directly from GitHub without downloading first.
 
 .EXAMPLE
-    .\SmartSort.ps1 -Preview
-    Runs a dry-run scan and displays the planned moves and protected items.
+    .\SmartSort.ps1 -Target Documents -Preview
+    Previews sorting your Windows Documents folder.
 
 .EXAMPLE
-    .\SmartSort.ps1 -DestinationPath "C:\SortedDownloads"
-    Sorts Downloads into C:\SortedDownloads after confirmation.
+    .\SmartSort.ps1 -Target USB
+    Auto-detects your connected pendrive/removable drive and sorts it safely.
 
 .EXAMPLE
-    .\SmartSort.ps1 -Force -SkipFolders
-    Non-interactive sort of loose files only (useful for Task Scheduler).
+    .\SmartSort.ps1 -SourcePath "D:\" -DestinationPath "D:\Sorted" -Force
+    Sorts a non-C: drive into D:\Sorted without prompting.
 
 .EXAMPLE
     .\SmartSort.ps1 -UndoLast
     Reverses the most recent sort and removes empty category folders it created.
 
 .NOTES
-    Version : 2.0.0
+    Version : 2.1.0
     License : MIT
     Requires: Windows PowerShell 5.1+ or PowerShell 7+ on Windows
 #>
 
 [CmdletBinding()]
 param(
+    [ValidateSet("", "Downloads", "Documents", "Pictures", "Music", "Videos", "USB")]
+    [string]$Target = "",
     [string]$SourcePath = "",
     [string]$DestinationPath = "",
     [switch]$Preview,
@@ -60,12 +60,12 @@ param(
 
 $Script:PrevErrorAction = $ErrorActionPreference
 $ErrorActionPreference = "Stop"
-$Script:Version = "2.0.0"
+$Script:Version = "2.1.0"
 $Script:SelfPath = $MyInvocation.MyCommand.Path
 $Script:IsRemoteRun = [string]::IsNullOrEmpty($Script:SelfPath)
 
 # ==============================================================================
-#  PATH, UI & UTILITY HELPERS
+#  PATH, DRIVE, UI & UTILITY HELPERS
 # ==============================================================================
 
 function Remove-OuterQuotes {
@@ -86,6 +86,11 @@ function Resolve-SafePath {
     $cleaned = Remove-OuterQuotes $InputPath
     if (-not $cleaned) {
         throw "Path cannot be empty."
+    }
+
+    # Normalize bare drive letters like "D:" or "E:" to root "D:\" / "E:\"
+    if ($cleaned -match '^[a-zA-Z]:$') {
+        $cleaned = "$cleaned\"
     }
 
     # Check drive letter existence early to prevent cryptic DriveNotFoundException errors
@@ -109,23 +114,128 @@ function Resolve-SafePath {
     }
 }
 
-function Get-DefaultDownloadsPath {
+function Get-KnownUserFolder {
+    param(
+        [ValidateSet("Downloads", "Documents", "Pictures", "Music", "Videos")]
+        [string]$FolderKey
+    )
+
+    $shellMap = @{
+        "Downloads" = "shell:Downloads"
+        "Documents" = "shell:Personal"
+        "Pictures"  = "shell:My Pictures"
+        "Music"     = "shell:My Music"
+        "Videos"    = "shell:My Video"
+    }
+
+    $envMap = @{
+        "Documents" = [Environment+SpecialFolder]::MyDocuments
+        "Pictures"  = [Environment+SpecialFolder]::MyPictures
+        "Music"     = [Environment+SpecialFolder]::MyMusic
+        "Videos"    = [Environment+SpecialFolder]::MyVideos
+    }
+
     $path = $null
     try {
-        $path = (New-Object -ComObject Shell.Application).NameSpace("shell:Downloads").Self.Path
+        $path = (New-Object -ComObject Shell.Application).NameSpace($shellMap[$FolderKey]).Self.Path
     } catch {
         $path = $null
     }
-    if (-not $path -or -not [System.IO.Directory]::Exists($path)) {
-        $path = Join-Path $env:USERPROFILE "Downloads"
+
+    if ((-not $path -or -not [System.IO.Directory]::Exists($path)) -and $envMap.ContainsKey($FolderKey)) {
+        try {
+            $path = [Environment]::GetFolderPath($envMap[$FolderKey])
+        } catch {
+            $path = $null
+        }
     }
+
+    if (-not $path -or -not [System.IO.Directory]::Exists($path)) {
+        $path = Join-Path $env:USERPROFILE $FolderKey
+    }
+
     return (Resolve-SafePath $path)
+}
+
+function Get-NonCDrives {
+    $list = [System.Collections.Generic.List[object]]::new()
+    try {
+        foreach ($d in [System.IO.DriveInfo]::GetDrives()) {
+            if (-not $d.IsReady) { continue }
+            if ($d.Name -ieq "C:\") { continue }
+            if ($d.DriveType -eq [System.IO.DriveType]::CDRom) { continue }
+
+            $typeLabel = switch ($d.DriveType) {
+                ([System.IO.DriveType]::Removable) { "Pendrive / Removable" }
+                ([System.IO.DriveType]::Fixed)     { "Local / External Drive" }
+                ([System.IO.DriveType]::Network)   { "Network Drive" }
+                default                            { $d.DriveType.ToString() }
+            }
+
+            $volLabel = if ($d.VolumeLabel) { $d.VolumeLabel } else { "No Label" }
+            $totalGB  = [math]::Round($d.TotalSize / 1GB, 1)
+            $freeGB   = [math]::Round($d.AvailableFreeSpace / 1GB, 1)
+
+            $list.Add([pscustomobject]@{
+                Root        = $d.Name
+                DriveLetter = $d.Name.TrimEnd('\')
+                Label       = $volLabel
+                Type        = $typeLabel
+                IsRemovable = ($d.DriveType -eq [System.IO.DriveType]::Removable)
+                TotalGB     = $totalGB
+                FreeGB      = $freeGB
+            })
+        }
+    } catch {
+        # Ignore drive enumeration error if restricted
+    }
+    return @($list)
+}
+
+function Resolve-TargetPreset {
+    param([string]$PresetName)
+
+    if (-not $PresetName) {
+        return (Get-KnownUserFolder -FolderKey "Downloads")
+    }
+
+    if ($PresetName -in @("Downloads", "Documents", "Pictures", "Music", "Videos")) {
+        return (Get-KnownUserFolder -FolderKey $PresetName)
+    }
+
+    if ($PresetName -eq "USB") {
+        $drives = @(Get-NonCDrives)
+        $usbDrives = @($drives | Where-Object { $_.IsRemovable })
+        $candidates = if ($usbDrives.Count -gt 0) { $usbDrives } else { $drives }
+
+        if ($candidates.Count -eq 0) {
+            throw "No pendrive or non-C: drive detected. Plug in a USB drive or pass -SourcePath."
+        }
+        if ($candidates.Count -eq 1) {
+            return (Resolve-SafePath $candidates[0].Root)
+        }
+
+        Write-Host ""
+        Write-Host "  Multiple drives detected:" -ForegroundColor Cyan
+        for ($i = 0; $i -lt $candidates.Count; $i++) {
+            $c = $candidates[$i]
+            Write-Host "    [$($i + 1)] $($c.Root)  ($($c.Label) - $($c.Type), $($c.FreeGB)/$($c.TotalGB) GB free)"
+        }
+        $pick = (Read-Host "  Select drive number [1-$($candidates.Count)]").Trim()
+        $idx = 0
+        if ([int]::TryParse($pick, [ref]$idx) -and $idx -ge 1 -and $idx -le $candidates.Count) {
+            return (Resolve-SafePath $candidates[$idx - 1].Root)
+        }
+        throw "Invalid drive selection."
+    }
+
+    return (Get-KnownUserFolder -FolderKey "Downloads")
 }
 
 function Write-Line {
     param(
         [string]$Char = "=",
-        [int]$Width = 64,
+        [int]$Width = 66,
         [string]$Color = "DarkCyan"
     )
     Write-Host ($Char * $Width) -ForegroundColor $Color
@@ -346,12 +456,12 @@ $Script:SkipExtensions = [System.Collections.Generic.HashSet[string]]::new(
 )
 
 $Script:JunkFileNames = [System.Collections.Generic.HashSet[string]]::new(
-    [string[]]@("desktop.ini", "thumbs.db", "ehthumbs.db", ".ds_store"),
+    [string[]]@("desktop.ini", "thumbs.db", "ehthumbs.db", ".ds_store", "autorun.inf"),
     [System.StringComparer]::OrdinalIgnoreCase
 )
 
 $Script:SystemFolderNames = [System.Collections.Generic.HashSet[string]]::new(
-    [string[]]@('$RECYCLE.BIN', "System Volume Information", "Recovery", "Config.Msi", "OneDrive", "Dropbox", "Google Drive", "iCloudDrive"),
+    [string[]]@('$RECYCLE.BIN', "System Volume Information", "Recovery", "Config.Msi", "OneDrive", "Dropbox", "Google Drive", "iCloudDrive", "FOUND.000", "FOUND.001"),
     [System.StringComparer]::OrdinalIgnoreCase
 )
 
@@ -1184,7 +1294,7 @@ function Invoke-SmartSort {
                 $keptItems.Add([pscustomobject]@{ Type = "Folder"; Name = $folder.Name; Status = "Skipped"; Reason = "Hidden/System/Link" })
                 continue
             }
-            if ($Script:SystemFolderNames.Contains($folder.Name) -or $folder.Name -ieq "_SortLogs") {
+            if ($Script:SystemFolderNames.Contains($folder.Name) -or $folder.Name -ieq "_SortLogs" -or $folder.Name -match '^FOUND\.\d{3}$') {
                 $keptItems.Add([pscustomobject]@{ Type = "Folder"; Name = $folder.Name; Status = "Protected"; Reason = "System or log folder" })
                 continue
             }
@@ -1370,7 +1480,7 @@ function Invoke-SmartSort {
     if ($logPath) {
         Write-Host "       Undo log : $logPath" -ForegroundColor DarkGray
         if ($Script:IsRemoteRun) {
-            Write-Host "       Undo cmd : Option [7] in menu, or run the remote URL with -UndoLast" -ForegroundColor DarkGray
+            Write-Host "       Undo cmd : Option [8] in menu, or run the remote URL with -UndoLast" -ForegroundColor DarkGray
         } else {
             Write-Host "       Undo cmd : .\SmartSort.ps1 -UndoLast" -ForegroundColor DarkGray
         }
@@ -1547,6 +1657,135 @@ function Invoke-IgnoreManager {
 }
 
 # ==============================================================================
+#  LOCATION & DRIVE SELECTOR (USER LIBRARIES + USB PENDRIVES + NON-C: DRIVES)
+# ==============================================================================
+
+function Select-SortLocation {
+    param([string]$CurrentSource)
+
+    $libraryKeys = @("Downloads", "Documents", "Pictures", "Music", "Videos")
+    $libraries = foreach ($key in $libraryKeys) {
+        $resolved = Get-KnownUserFolder -FolderKey $key
+        [pscustomobject]@{
+            Name   = $key
+            Path   = $resolved
+            Exists = [System.IO.Directory]::Exists($resolved)
+        }
+    }
+
+    $drives = @(Get-NonCDrives)
+
+    Write-Host ""
+    Write-Line -Char "=" -Color "Cyan"
+    Write-Host "  CHOOSE WHICH LOCATION OR DRIVE TO SORT" -ForegroundColor Cyan
+    Write-Line -Char "=" -Color "Cyan"
+    Write-Host "  Current : $CurrentSource" -ForegroundColor DarkGray
+    Write-Host ""
+    Write-Host "  WINDOWS USER FOLDERS:" -ForegroundColor Yellow
+
+    for ($i = 0; $i -lt $libraries.Count; $i++) {
+        $lib = $libraries[$i]
+        $num = $i + 1
+        $tag = if ($lib.Exists) { "" } else { " [Not Found]" }
+        Write-Host ("    [{0}] {1,-10} -> {2}{3}" -f $num, $lib.Name, $lib.Path, $tag)
+    }
+
+    Write-Host ""
+    Write-Host "  PENDRIVES & OTHER DRIVES (NON-C:):" -ForegroundColor Yellow
+    if ($drives.Count -eq 0) {
+        Write-Host "    (No pendrive or non-C: drive detected right now)" -ForegroundColor DarkGray
+    } else {
+        for ($j = 0; $j -lt $drives.Count; $j++) {
+            $drv = $drives[$j]
+            $num = $libraries.Count + $j + 1
+            Write-Host ("    [{0}] {1,-10} -> {2} ({3}, {4}/{5} GB free)" -f $num, $drv.Root, $drv.Label, $drv.Type, $drv.FreeGB, $drv.TotalGB)
+        }
+    }
+
+    Write-Host ""
+    Write-Host "  OTHER:" -ForegroundColor DarkCyan
+    Write-Host "    [C] Enter Custom Folder Path"
+    Write-Host "    [B] Back to Main Menu"
+    Write-Line -Char "-" -Color "DarkCyan"
+
+    $maxOption = $libraries.Count + $drives.Count
+    $choice = (Read-Host "  Select location [1-$maxOption, C, B]").Trim().ToUpper()
+
+    if ($choice -eq "B" -or -not $choice) {
+        return $null
+    }
+
+    if ($choice -eq "C") {
+        $custom = Read-Host "  Enter full folder or drive path (quotes OK)"
+        if (-not $custom) { return $null }
+        $candidate = Resolve-SafePath $custom
+        if (-not [System.IO.Directory]::Exists($candidate)) {
+            throw "Folder does not exist: $candidate"
+        }
+        return $candidate
+    }
+
+    $pickedNum = 0
+    if (-not [int]::TryParse($choice, [ref]$pickedNum) -or $pickedNum -lt 1 -or $pickedNum -gt $maxOption) {
+        throw "Invalid choice '$choice'."
+    }
+
+    # Picked a Windows library (1..5)
+    if ($pickedNum -le $libraries.Count) {
+        $chosenLib = $libraries[$pickedNum - 1]
+        if (-not $chosenLib.Exists) {
+            throw "$($chosenLib.Name) folder was not found at: $($chosenLib.Path)"
+        }
+        return $chosenLib.Path
+    }
+
+    # Picked a Pendrive / non-C: drive -> ask Root vs Subfolder
+    $chosenDrive = $drives[$pickedNum - $libraries.Count - 1]
+    $driveRoot = Resolve-SafePath $chosenDrive.Root
+
+    Write-Host ""
+    Write-Host "  Selected Drive: $driveRoot ($($chosenDrive.Label) - $($chosenDrive.Type))" -ForegroundColor Cyan
+    Write-Host "    [1] Sort entire drive root ($driveRoot)"
+    Write-Host "    [2] Pick a specific folder inside $driveRoot"
+    $scope = (Read-Host "  Choose scope [1-2, default=1]").Trim()
+
+    if ($scope -eq "2") {
+        $subDirs = @(Get-ChildItem -LiteralPath $driveRoot -Directory -ErrorAction SilentlyContinue |
+                     Where-Object {
+                         -not $Script:SystemFolderNames.Contains($_.Name) -and
+                         $_.Name -ne "_SortLogs" -and
+                         $_.Name -notmatch '^FOUND\.\d{3}$'
+                     })
+
+        if ($subDirs.Count -gt 0) {
+            Write-Host ""
+            Write-Host "  Folders on ${driveRoot}:" -ForegroundColor Yellow
+            for ($k = 0; $k -lt $subDirs.Count; $k++) {
+                Write-Host "    [$($k + 1)] $($subDirs[$k].Name)"
+            }
+            Write-Host "    [M] Type a manual subfolder path"
+            $subPick = (Read-Host "  Choose folder [1-$($subDirs.Count), M]").Trim().ToUpper()
+
+            $subIdx = 0
+            if ([int]::TryParse($subPick, [ref]$subIdx) -and $subIdx -ge 1 -and $subIdx -le $subDirs.Count) {
+                return (Resolve-SafePath $subDirs[$subIdx - 1].FullName)
+            }
+        }
+
+        $rel = (Remove-OuterQuotes (Read-Host "  Enter folder path inside $driveRoot (e.g. Photos\2026)")).Trim()
+        if (-not $rel) { return $driveRoot }
+        $combined = if ([System.IO.Path]::IsPathRooted($rel)) { $rel } else { [System.IO.Path]::Combine($driveRoot, $rel) }
+        $resolvedSub = Resolve-SafePath $combined
+        if (-not [System.IO.Directory]::Exists($resolvedSub)) {
+            throw "Folder does not exist: $resolvedSub"
+        }
+        return $resolvedSub
+    }
+
+    return $driveRoot
+}
+
+# ==============================================================================
 #  INTERACTIVE STEP-BY-STEP MENU
 # ==============================================================================
 
@@ -1561,29 +1800,30 @@ function Start-InteractiveMenu {
     while ($true) {
         $undoCount = @(Get-UndoLogFiles -CandidateRoots @($currentDest, $currentSource)).Count
         $ignoreCount = @(Get-IgnorePatterns -SourceDir $currentSource -ExtraList $IgnoreList).Count
+        $otherDrivesCount = @(Get-NonCDrives).Count
 
         Clear-Host
         Write-Line -Char "=" -Color "Cyan"
         Write-Host "    SMARTSORT-PS  v$Script:Version  |  Smart Windows File Organizer" -ForegroundColor Cyan
         Write-Line -Char "=" -Color "Cyan"
-        Write-Host "  Source Folder : $currentSource" -ForegroundColor White
+        Write-Host "  Active Target : $currentSource" -ForegroundColor White
         Write-Host "  Destination   : $(if ($currentDest -ieq $currentSource) { "$currentDest (Sort in place)" } else { $currentDest })" -ForegroundColor White
         Write-Host "  Safety Guards : Shortcuts + VMware/VBox + Python venv + Locks" -ForegroundColor DarkGray
-        Write-Host "  Undo Logs     : $undoCount   |   Custom Ignore Rules: $ignoreCount" -ForegroundColor DarkGray
+        Write-Host "  Other Drives  : $otherDrivesCount detected   |   Undo Logs: $undoCount   |   Ignore Rules: $ignoreCount" -ForegroundColor DarkGray
         Write-Line -Char "-" -Color "DarkCyan"
         Write-Host ""
-        Write-Host "  RECOMMENDED WORKFLOW:" -ForegroundColor Yellow
-        Write-Host "    [1] Preview Sort Plan       (Step 1: safe dry-run, moves nothing)"
-        Write-Host "    [2] Smart Sort Now          (Step 2: sort files & safe folders)"
-        Write-Host "    [3] Smart Sort to Folder    (Step 2 alt: send to custom folder)"
+        Write-Host "  STEP-BY-STEP WORKFLOW:" -ForegroundColor Yellow
+        Write-Host "    [1] Choose Location to Sort   (Downloads, Docs, Media, USB/Drives)"
+        Write-Host "    [2] Preview Sort Plan         (Dry-run scan, moves nothing)"
+        Write-Host "    [3] Smart Sort Now            (Sort files & safe folders in place)"
+        Write-Host "    [4] Smart Sort to Folder      (Send sorted files to custom folder)"
         Write-Host ""
         Write-Host "  MORE OPTIONS:" -ForegroundColor DarkCyan
-        Write-Host "    [4] Sort Files Only         (leave all folders untouched)"
-        Write-Host "    [5] Inspect Protected Items (see why apps/VMs/files stay put)"
-        Write-Host "    [6] Manage Ignore List      (.smartsort-ignore.txt)"
-        Write-Host "    [7] Undo Last Sort          (restore items & clean empty dirs)"
-        Write-Host "    [8] Undo from Log File      (paste CSV path)"
-        Write-Host "    [9] Change Source Folder"
+        Write-Host "    [5] Sort Files Only           (Leave all folders untouched)"
+        Write-Host "    [6] Inspect Protected Items   (See why apps/VMs/files stay put)"
+        Write-Host "    [7] Manage Ignore List        (.smartsort-ignore.txt)"
+        Write-Host "    [8] Undo Last Sort            (Restore items & clean empty dirs)"
+        Write-Host "    [9] Undo from Log File        (Paste CSV path)"
         Write-Host "    [0] Exit"
         Write-Host ""
         Write-Line -Char "=" -Color "Cyan"
@@ -1593,14 +1833,23 @@ function Start-InteractiveMenu {
         try {
             switch ($pick) {
                 "1" {
+                    $newSource = Select-SortLocation -CurrentSource $currentSource
+                    if ($newSource) {
+                        $currentSource = $newSource
+                        $currentDest   = $newSource
+                        Write-Status "OK" "Active target set to: $currentSource" "Green"
+                        Start-Sleep -Milliseconds 750
+                    }
+                }
+                "2" {
                     Invoke-SmartSort -SrcPath $currentSource -DestPath $currentDest -DryRun -NoFolders:$SkipFolders -MixedFolders:$IncludeMixedFolders -AllowProtected:$MoveProtected -ExtraIgnore $IgnoreList -ScanMaxFiles $MaxFolderScanFiles -ScanMaxDepth $MaxFolderScanDepth
                     Wait-ForEnter
                 }
-                "2" {
+                "3" {
                     Invoke-SmartSort -SrcPath $currentSource -DestPath $currentDest -NoFolders:$SkipFolders -MixedFolders:$IncludeMixedFolders -AllowProtected:$MoveProtected -ExtraIgnore $IgnoreList -ScanMaxFiles $MaxFolderScanFiles -ScanMaxDepth $MaxFolderScanDepth
                     Wait-ForEnter
                 }
-                "3" {
+                "4" {
                     $custom = Read-Host "  Enter destination folder path (quotes OK)"
                     if ($custom) {
                         $resolvedDest = Resolve-SafePath $custom
@@ -1609,41 +1858,26 @@ function Start-InteractiveMenu {
                     }
                     Wait-ForEnter
                 }
-                "4" {
+                "5" {
                     Invoke-SmartSort -SrcPath $currentSource -DestPath $currentDest -NoFolders -ExtraIgnore $IgnoreList -ScanMaxFiles $MaxFolderScanFiles -ScanMaxDepth $MaxFolderScanDepth
                     Wait-ForEnter
                 }
-                "5" {
+                "6" {
                     Invoke-SmartSort -SrcPath $currentSource -DestPath $currentDest -InspectProtectedOnly -AllowProtected:$false -ExtraIgnore $IgnoreList -ScanMaxFiles $MaxFolderScanFiles -ScanMaxDepth $MaxFolderScanDepth
                     Wait-ForEnter
                 }
-                "6" {
+                "7" {
                     Invoke-IgnoreManager -SrcPath $currentSource
                 }
-                "7" {
+                "8" {
                     Invoke-UndoSort -SrcPath $currentSource -DestPath $currentDest
                     Wait-ForEnter
                 }
-                "8" {
+                "9" {
                     $logInput = Read-Host "  Paste full path to move_log_*.csv (quotes OK)"
                     if ($logInput) {
                         Invoke-UndoSort -SrcPath $currentSource -DestPath $currentDest -SpecificLog $logInput
                     }
-                    Wait-ForEnter
-                }
-                "9" {
-                    $srcInput = Read-Host "  Enter new source folder path (blank = Downloads)"
-                    if (-not $srcInput) {
-                        $currentSource = Get-DefaultDownloadsPath
-                    } else {
-                        $candidate = Resolve-SafePath $srcInput
-                        if (-not [System.IO.Directory]::Exists($candidate)) {
-                            throw "Folder does not exist: $candidate"
-                        }
-                        $currentSource = $candidate
-                    }
-                    $currentDest = $currentSource
-                    Write-Status "OK" "Source updated to: $currentSource" "Green"
                     Wait-ForEnter
                 }
                 "0" {
@@ -1668,8 +1902,19 @@ function Start-InteractiveMenu {
 # ==============================================================================
 
 try {
-    $resolvedSource = if ($SourcePath) { Resolve-SafePath $SourcePath } else { Get-DefaultDownloadsPath }
-    $resolvedDest   = if ($DestinationPath) { Resolve-SafePath $DestinationPath } else { $resolvedSource }
+    $resolvedSource = if ($SourcePath) {
+        Resolve-SafePath $SourcePath
+    } elseif ($Target) {
+        Resolve-TargetPreset -PresetName $Target
+    } else {
+        Get-KnownUserFolder -FolderKey "Downloads"
+    }
+
+    $resolvedDest = if ($DestinationPath) {
+        Resolve-SafePath $DestinationPath
+    } else {
+        $resolvedSource
+    }
 
     if ($UndoLast -or $UndoLog) {
         Invoke-UndoSort -SrcPath $resolvedSource -DestPath $resolvedDest -SpecificLog $UndoLog
@@ -1677,7 +1922,8 @@ try {
         return
     }
 
-    if ($Menu -or $PSBoundParameters.Count -eq 0) {
+    $onlyTargetPassed = ($PSBoundParameters.Count -eq 1 -and $PSBoundParameters.ContainsKey("Target"))
+    if ($Menu -or $PSBoundParameters.Count -eq 0 -or $onlyTargetPassed) {
         Start-InteractiveMenu -InitialSource $resolvedSource -InitialDest $resolvedDest
         if (-not $Script:IsRemoteRun) { exit 0 }
         return
