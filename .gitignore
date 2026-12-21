@@ -1,0 +1,6 @@
+_SortLogs/
+.smartsort-ignore.txt
+*.log
+*.csv
+Thumbs.db
+desktop.ini
